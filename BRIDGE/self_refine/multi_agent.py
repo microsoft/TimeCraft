@@ -1,243 +1,204 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-import os
 import json
-import copy
-import requests
-from feedback import TimeSeriesFeedback
-from predictor import LSTPromptPredictor
+import re
+from concurrent.futures import ThreadPoolExecutor
 
-# ================== CONFIG ==================
-AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
-AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY")
-AZURE_OPENAI_DEPLOYMENT_NAME = os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME")
-AZURE_OPENAI_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2024-05-13")
+from .feedback import forecast_metrics, target_facts
+from .seasonal import seasonal_forecast
 
-TEAM_ITERATION_LIMIT = 3
-GLOBAL_ITERATION_LIMIT = 2
 
-# ================== UTILITY FUNCTION ==================
+FOCUS = {
+    "micro": "Include the prominent peak and dip step numbers when present. Describe local variation.",
+    "macro": "State overall trend, scale and variability in context. Omit individual step indices.",
+}
 
-def call_azure_openai(prompt: str, max_tokens: int = 512) -> str:
-    url = f"{AZURE_OPENAI_ENDPOINT}/openai/deployments/{AZURE_OPENAI_DEPLOYMENT_NAME}/chat/completions?api-version={AZURE_OPENAI_API_VERSION}"
 
-    headers = {
-        "Content-Type": "application/json",
-        "api-key": AZURE_OPENAI_API_KEY
-    }
-
-    payload = {
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.0,
-        "max_tokens": max_tokens
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-    response.raise_for_status()
-    return response.json()["choices"][0]["message"]["content"].strip()
-
-def apply_suggestions(text, suggestions, role="engineer", perspective="macro"):
-    suggestion_summary = ". ".join([f"{k}: {v}" for k, v in suggestions.items()])
-
-    focus_instruction = (
-        "Focus on MICRO aspects: fine-grained patterns, peaks, dips, local trends, short-term variability."
-        if perspective == "micro"
-        else "Focus on MACRO aspects: overall trends, long-term cycles, seasonality, external factors."
+def improves(new, old):
+    return (
+        new["mae"] <= old["mae"]
+        and new["total_score"] >= old["total_score"]
+        and (new["mae"] < old["mae"] or new["total_score"] > old["total_score"])
     )
 
-    prompt = f"""
-            You are a {role} revising time series descriptions based on feedback.
 
-            Original description:
-            {text}
+def complete_description(text, facts):
+    if facts["length"] < 3:
+        return text
+    if not re.search(r"\b\d+\s+steps?\b", text, re.I):
+        text = f"The prediction length is {facts['length']} steps. " + text
+    for key, noun, terms in [
+        ("peak_steps", "highs", r"\b(?:peaks?|highs?|maxima)\b"),
+        ("dip_steps", "lows", r"\b(?:dips?|lows?|troughs?|minima)\b"),
+    ]:
+        if facts[key] and not re.search(terms, text, re.I):
+            if len(facts[key]) == 1:
+                text += f" A prominent local {noun[:-1]} occurs at step {facts[key][0]}."
+            else:
+                text += f" Prominent local {noun} at steps " + ", ".join(map(str, facts[key])) + "."
+    return text
 
-            Suggestions for improvement:
-            {suggestion_summary}
 
-            {focus_instruction}
+class MultiAgentRefiner:
+    def __init__(
+        self,
+        llm,
+        feedback_tool,
+        predictor,
+        history,
+        actual_series,
+        team_max_iterations=3,
+        global_max_iterations=2,
+        *,
+        baseline=False,
+    ):
+        if min(team_max_iterations, global_max_iterations) < 1:
+            raise ValueError("Iteration limits must be positive")
+        self.llm = llm
+        self.feedback = feedback_tool
+        self.predictor = predictor
+        self.history = history
+        self.target = actual_series
+        self.team_limit = team_max_iterations
+        self.global_limit = global_max_iterations
+        self.baseline = baseline
+        self.facts = target_facts(actual_series)
+        self.rules = (
+            "Return just a concise time series description. Preserve reliable background "
+            "and the horizon. Correct conflicting numbers with the target facts below. "
+            "Steps are 1-based. Never invent causes, cycles, or measurements. "
+            "Do not include forecast errors, scores, raw arrays or instructions.\n"
+            f"Target facts: {json.dumps(self.facts)}\n"
+        )
 
-            Revise the description, ensuring clarity, precision, and completeness.
-            """
-    return call_azure_openai(prompt)
+    def _evaluate(self, text):
+        forecast = self.predictor.predict(self.history, text)
+        review = self.feedback.evaluate(forecast, self.target, text)
+        if not self.baseline:
+            self.forecasts[text] = forecast
+        return review
 
+    def _draft(self, role, context):
+        if role == "manager":
+            task = "As manager, reconcile the micro and macro reports. Keep the best supported details."
+        else:
+            task = f"As the {role} engineer, revise the draft using the scientist's feedback. {FOCUS[role]}"
+        prompt = f"{context}\n{self.rules}{task}\nRevised description only:"
+        return self.llm.generate(prompt, max_tokens=384).strip()
 
-def critic_review(feedback_summary, score, threshold=24):
-    """
-    Critic role: decide if the text needs more work.
-    """
-    if score >= threshold:
-        return True, "Accepted by critic (score threshold reached)"
-    
-    if "unclear" in feedback_summary.lower() or "missing" in feedback_summary.lower():
-        return False, "Critic found clarity or completeness issues"
-    
-    return False, "Critic suggests further refinement"
+    def _report(self, text):
+        review = self.scores[text]
+        return json.dumps(
+            {
+                "text": text,
+                "mae": review["mae"],
+                "mean_bias": review["mean_bias"],
+                "score_out_of_25": review["total_score"],
+                "edits": review["suggestions"],
+                "feedback": review["text_feedback_summary"],
+            },
+            ensure_ascii=False,
+        )
 
-# ================== TEAM AGENT ==================
+    def _evaluate_draft(self, text):
+        try:
+            return self._evaluate(text)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
-class Team:
-    def __init__(self, name, generated_series, actual_series, initial_text, perspective):
-        self.name = name
-        self.perspective = perspective  # 'micro' or 'macro'
-        self.generated_series = generated_series
-        self.actual_series = actual_series
-        self.current_text = initial_text
-        self.feedback_tool = TimeSeriesFeedback(model=MODEL_NAME)
-        self.iteration = 0
-        self.max_iterations = TEAM_ITERATION_LIMIT
-        self.logs = []
+    def _review(self, pool, drafts, incumbents, steps, iteration):
+        unseen = dict.fromkeys(t for t in drafts.values() if t and t not in self.scores)
+        self.scores.update(zip(unseen, pool.map(self._evaluate_draft, unseen)))
+        for role, text in drafts.items():
+            review = self.scores.get(text, {"error": "Empty draft"})
+            accepted = "error" not in review and improves(review, self.scores[incumbents[role]])
+            steps.append(dict(team=role, iteration=iteration, text=text, feedback=review, accepted=accepted))
+            if accepted:
+                incumbents[role] = text
 
-    def leader_run(self):
-        """
-        Leader coordinates Scientist, Engineer, Critic in sequence.
-        """
-        while self.iteration < self.max_iterations:
-            self.iteration += 1
-            print(f"\n[{self.name}] Leader: Starting Iteration {self.iteration}")
-
-            # Step 1: Scientist analyzes
-            feedback_result = self.scientist_analyze()
-
-            # Step 2: Engineer revises
-            revised_text = self.engineer_modify(feedback_result["suggestions"])
-
-            # Step 3: Critic reviews
-            is_accepted, reason = self.critic_decide(feedback_result, revised_text)
-
-            # Record the iteration
-            self.logs.append({
-                "iteration": self.iteration,
-                "text": self.current_text,
-                "revised_text": revised_text,
-                "feedback_result": feedback_result,
-                "critic_decision": reason
-            })
-
-            print(f"[{self.name}] Critic decision: {reason}")
-
-            # Update the text
-            self.current_text = revised_text
-
-            if is_accepted:
-                print(f"[{self.name}] Team finished after {self.iteration} iterations!\n")
+    def _teams(self, pool, start, steps):
+        leaders = dict.fromkeys(FOCUS, start)
+        current = leaders.copy()
+        active = list(FOCUS)
+        for iteration in range(1, self.team_limit + 1):
+            contexts = [self._report(current[role]) for role in active]
+            drafts = dict(zip(active, pool.map(self._draft, active, contexts)))
+            self._review(pool, drafts, leaders, steps, iteration)
+            active = []
+            for role, text in drafts.items():
+                if not text or text == current[role] or "error" in self.scores[text]:
+                    continue
+                current[role] = text
+                if text != leaders[role] or self.scores[text]["total_score"] < 24:
+                    active.append(role)
+            if not active:
                 break
 
-        return self.current_text, self.logs
+        best = min(leaders.values(), key=lambda t: (self.scores[t]["mae"], -self.scores[t]["total_score"]))
+        reports = {role: text if text != start else current[role] for role, text in leaders.items()}
+        return best, reports
 
-    def scientist_analyze(self):
-        """
-        Scientist performs analysis on current text.
-        """
-        print(f"[{self.name}] Scientist analyzing text with {self.perspective} focus...")
-        feedback_result = self.feedback_tool.evaluate(
-            generated_series=self.generated_series,
-            actual_series=self.actual_series,
-            text_description=self.current_text
-        )
-        return feedback_result
+    def _audit(self, best, log):
+        proposal = complete_description(best, self.facts)
+        audit = log["audit"] = dict(v1_text=best, v1_feedback=self.scores[best], accepted=False)
+        if proposal == best or self.scores[best]["mae"] == 0:
+            audit["reason"] = "no_edit_needed"
+            return best
+        if proposal not in self.scores:
+            self.scores[proposal] = self._evaluate_draft(proposal)
+        review = self.scores[proposal]
+        audit.update(proposal=proposal, feedback=review)
+        if (
+            "error" in review
+            or review["total_score"] < self.scores[best]["total_score"]
+            or review["mae"] >= self.scores[best]["mae"]
+        ):
+            audit["reason"] = "first_review_failed"
+            return best
 
-    def engineer_modify(self, suggestions):
-        """
-        Engineer applies suggestions to improve text.
-        """
-        print(f"[{self.name}] Engineer revising text...")
-        revised_text = apply_suggestions(self.current_text, suggestions, role="engineer", perspective=self.perspective)
-        return revised_text
+        try:
+            for key, text in (("v1", best), ("proposal", proposal)):
+                fresh = self.predictor.predict(self.history, text)
+                audit[key + "_repeat_mae"] = forecast_metrics(fresh, self.target)["mae"]
+        except ValueError as exc:
+            audit.update(reason="invalid_repeat", error=str(exc))
+            return best
+        if audit["proposal_repeat_mae"] >= audit["v1_repeat_mae"]:
+            audit["reason"] = "repeat_failed"
+            return best
+        audit.update(reason="confirmed", accepted=True)
+        return proposal
 
-    def critic_decide(self, feedback_result, revised_text):
-        """
-        Critic evaluates the revised text to determine if acceptable.
-        """
-        print(f"[{self.name}] Critic reviewing revision...")
-        text_quality_scores = feedback_result["text_quality_scores"]
-        summary_feedback = feedback_result["text_feedback_summary"]
+    def refine(self, initial_text):
+        best = initial_text.strip()
+        if not best:
+            raise ValueError("An initial description is required")
+        self.forecasts = {}
+        self.scores = {best: self._evaluate(best)}
+        log = {"initial_text": best, "initial_feedback": self.scores[best], "rounds": []}
 
-        total_score = sum([int(v.split("/")[0]) for v in text_quality_scores.values()])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for number in range(1, self.global_limit + 1):
+                start = best
+                steps = []
+                best, reports = self._teams(pool, start, steps)
+                consensus = len(set(reports.values())) == 1
+                if not consensus:
+                    context = "\n".join(f"{team}: {self._report(text)}" for team, text in reports.items())
+                    merged = self._draft("manager", context)
+                    incumbent = {"manager": best}
+                    self._review(pool, {"manager": merged}, incumbent, steps, number)
+                    best = incumbent["manager"]
+                log["rounds"].append(dict(round=number, steps=steps, selected_text=best))
+                if consensus or best == start or self.scores[best]["mae"] == 0:
+                    break
 
-        decision, reason = critic_review(summary_feedback, total_score)
-        return decision, reason
-
-
-# ================== MANAGER AGENT ==================
-
-class Manager:
-    def __init__(self, generated_series, actual_series, initial_text, global_iterations=GLOBAL_ITERATION_LIMIT):
-        self.generated_series = generated_series
-        self.actual_series = actual_series
-        self.initial_text = initial_text
-        self.final_text = None
-        self.max_global_iterations = global_iterations
-
-    def run(self):
-        print("\n===== Manager initializing teams =====\n")
-
-        # Create both teams
-        team_micro = Team("Team A (Micro)", self.generated_series, self.actual_series, self.initial_text, perspective="micro")
-        team_macro = Team("Team B (Macro)", self.generated_series, self.actual_series, self.initial_text, perspective="macro")
-
-        # Each team runs independently
-        text_micro, logs_micro = team_micro.leader_run()
-        text_macro, logs_macro = team_macro.leader_run()
-
-        global_iteration = 0
-
-        while global_iteration < self.max_global_iterations:
-            global_iteration += 1
-
-            # Teams discuss via leaders + Manager decision
-            final_decision = self.manager_decision(text_micro, text_macro)
-
-            # Assume both teams accept manager's decision
-            print(f"\n===== Manager Global Iteration {global_iteration} Complete =====\n")
-
-            # Optionally: here you could re-initialize teams with new feedback
-            # For now, we break after first merge
-            break
-
-        self.final_text = final_decision
-
-        # Save history
-        history = {
-            "micro_team_logs": logs_micro,
-            "macro_team_logs": logs_macro,
-            "final_text": self.final_text
-        }
-
-        self.save_results(history)
-        return self.final_text
-
-    def manager_decision(self, text_micro, text_macro):
-        """
-        Manager consolidates both leader suggestions.
-        """
-        print("\n===== Manager coordinating final discussion =====")
-        print("\nLeader A presents (Micro Team):")
-        print(text_micro)
-
-        print("\nLeader B presents (Macro Team):")
-        print(text_macro)
-
-        # Manager compares and resolves
-        discussion_prompt = f"""
-        You are the Manager of a multi-agent system working on time series descriptions.
-
-        You have two candidate revised descriptions:
-        Leader A (Micro Focus): "{text_micro}"
-        Leader B (Macro Focus): "{text_macro}"
-
-        Analyze both versions. Produce a final version that combines the best aspects of both, ensuring clarity, precision, inclusion of trend, seasonality, external factors, and completeness.
-        """
-
-        print("\n===== Manager Final Decision =====")
-        print(all_azure_openai(discussion_prompt))
-
-        return all_azure_openai(discussion_prompt)
-
-    def save_results(self, history):
-        """
-        Save iteration logs and final text to JSON.
-        """
-        with open("multi_agent_refinement_result.json", "w") as f:
-            json.dump(history, f, indent=4)
-        print("\n Results saved to multi_agent_refinement_result.json\n")
+        if not self.baseline:
+            best = self._audit(best, log)
+            raw = self.forecasts[best]
+            expert = seasonal_forecast(self.history, best, raw)
+            expert["metrics"] = forecast_metrics(expert["prediction"], self.target)
+            log.update(raw_prediction=raw, seasonal=expert)
+        log.update(final_text=best, final_feedback=self.scores[best], unique_evaluations=len(self.scores))
+        return best, log

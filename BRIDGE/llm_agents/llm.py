@@ -1,32 +1,35 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-import openai
 import os
-from pydantic import BaseModel
-from typing import List, Optional
+from typing import Optional
 
-# os.environ['OPENAI_API_KEY'] = "xxx"
+import openai
+from pydantic import BaseModel, Field
+
 
 class ChatLLM(BaseModel):
-    model: str = 'gpt-4o-2024-05-13'
+    model: str = "gpt-4o-2024-05-13"
     temperature: float = 0.0
-    api_key: Optional[str] = None
+    api_key: Optional[str] = Field(default=None, repr=False)
 
     def __init__(self, **data):
         super().__init__(**data)
-        if self.api_key is None:
-            self.api_key = os.getenv("OPENAI_API_KEY")
+        self.api_key = self.api_key or os.getenv("OPENAI_API_KEY")
         if not self.api_key:
-            raise ValueError("No API key provided. Please set the OPENAI_API_KEY environment variable or provide it explicitly.")
-        openai.api_key = self.api_key
+            raise ValueError("Set OPENAI_API_KEY or supply an API key.")
 
-    def generate(self, prompt: str, stop: List[str] = None):
+    def generate_many(self, prompt, *, n=1, temperature=None, **options):
         response = openai.ChatCompletion.create(
+            api_key=self.api_key,
             model=self.model,
             messages=[{"role": "user", "content": prompt}],
-            temperature=self.temperature,
-            stop=stop
+            temperature=self.temperature if temperature is None else temperature,
+            n=n,
+            request_timeout=120,
+            **options,
         )
-        return response.choices[0].message.content
+        return [choice.message.content or "" for choice in response.choices]
 
+    def generate(self, prompt, **options):
+        return self.generate_many(prompt, **options)[0]
