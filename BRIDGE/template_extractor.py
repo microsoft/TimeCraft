@@ -1,8 +1,6 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-"""Generalize approved descriptions into a reusable BRIDGE template library."""
-
 import json
 import re
 from pathlib import Path
@@ -51,7 +49,6 @@ class TemplateExtractor:
         if not result.get("final_text"):
             raise ValueError("Expected a refinement JSON with final_text")
         template = self.generate_template_from_final_text(result["final_text"])
-        # Short model answers sometimes omit the horizon or retain the source direction.
         template = re.sub(
             r"\b(rising|falling|flat|upward|downward|increasing|decreasing)\b",
             "{trend}",
@@ -61,9 +58,7 @@ class TemplateExtractor:
         if "{prediction_length}" not in template:
             template = "The prediction length is {prediction_length} steps. " + template
         dataset = result.get("settings", {}).get("dataset", "")
-        # Match dataset names even when an agent changes spaces or punctuation.
         name_pattern = r"\W*".join(map(re.escape, re.findall(r"\w", dataset)))
-        # Validate the actual format string, without a second model or dummy data.
         fields = set()
         for literal, name, spec, conversion in Formatter().parse(template):
             if re.search(r"\d", literal) or (

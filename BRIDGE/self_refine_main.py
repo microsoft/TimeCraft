@@ -17,7 +17,6 @@ from ts_to_text import load_dataset
 
 def load_window(path, horizon):
     data = pd.read_csv(path)
-    # Same convention as upstream: timestamp, value. Also accept value-only CSV.
     values = data.iloc[:, 1 if data.shape[1] > 1 else 0].to_numpy(dtype=float)
     if not np.isfinite(values).all():
         raise ValueError("Time series must contain only finite numbers")
@@ -89,11 +88,9 @@ def main(argv=None):
 
     parser.add_argument("--openai_key", help="OpenAI API key")
 
-    # LLM settings
     parser.add_argument("--openai_model", default="gpt-4o-2024-05-13", help="OpenAI model name")
     parser.add_argument("--llm_optimize", action="store_true", help="Use LLM to optimize text descriptions")
 
-    # Time series files and descriptions
     parser.add_argument("--ts_file", help="CSV file containing time series data")
     parser.add_argument("--dataset_name", help="Name/ID of the dataset for description templates")
     parser.add_argument(
@@ -104,7 +101,6 @@ def main(argv=None):
     parser.add_argument("--description_template_file", help="Path to description template JSON file")
     parser.add_argument("--json_file", help="Description bank or dataset metadata JSON")
 
-    # Output files
     parser.add_argument("--output_file", help="Refinement output JSON")
     parser.add_argument(
         "--output_template_file",
@@ -112,7 +108,6 @@ def main(argv=None):
         help="Path to save extracted templates",
     )
 
-    # Candidate collection / extraction
     parser.add_argument(
         "--collect_candidate", action="store_true", help="Collect text candidates from the web"
     )
@@ -121,10 +116,8 @@ def main(argv=None):
     )
     parser.add_argument("--template_input_file", help="Input file path for template extraction")
 
-    # Feedback & Evaluation
     parser.add_argument("--feedback_example_file", help="Optional JSONL review examples")
 
-    # Multi-agent refinement
     parser.add_argument("--refine", action="store_true", help="Run the multi-agent self-refinement process")
 
     parser.add_argument(

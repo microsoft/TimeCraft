@@ -1,8 +1,6 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-"""Populate a fixed BRIDGE template library with window statistics."""
-
 import json
 import random
 from pathlib import Path
