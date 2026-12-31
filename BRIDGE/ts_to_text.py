@@ -1,178 +1,97 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-import random
-import pandas as pd
-from tqdm import tqdm
+"""Populate a fixed BRIDGE template library with window statistics."""
+
 import json
-import os
-import openai
+import random
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from llm_agents import ChatLLM
+from self_refine.feedback import target_facts
 
 
-def load_text_file(filepath):
-    with open(filepath, "r", encoding="utf-8") as f:
-        return f.read().strip()
+DEFAULT_TEMPLATE = (
+    "Over {prediction_length} steps, values range from {min_value} to {max_value}, "
+    "with mean {mean_value} and standard deviation {std_value}. "
+    "The linear trend is {trend}."
+)
+
 
 def load_json_file(filepath):
-    with open(filepath, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-def generate_dataset_description(dataset_name, json_file="dataset_description_bank.json"):
-    """
-    Generate a dataset-level description based on metadata in a JSON file.
-    """
-    try:
-        with open(json_file, "r") as file:
-            datasets = json.load(file)
-
-        if dataset_name in datasets:
-            dataset_info = datasets[dataset_name]
-            selected_template = random.choice(dataset_templates)
-            return selected_template.format(
-                dataset_name=dataset_name,
-                frequency=dataset_info["frequency"],
-                data_description=dataset_info["data_description"],
-                start_date=dataset_info["start_date"],
-                end_date=dataset_info["end_date"],
-                domain=dataset_info.get("domain", "general")
-            )
-        else:
-            return f"No information found for dataset: {dataset_name}"
-    except FileNotFoundError:
-        return f"Error: JSON file '{json_file}' not found."
-    except KeyError as e:
-        return f"Error: Missing key {e} in dataset information."
-
-def compute_variability_summary(std_dev, mean_val):
-    """
-    Assess the variability level of a time series window based on standard deviation relative to the mean.
-    """
-    if std_dev / mean_val > 0.5:
-        return "high"
-    elif std_dev / mean_val > 0.2:
-        return "moderate"
-    else:
-        return "low"
-
-def compute_trend(data):
-    """
-    Determine the overall trend in a time series window.
-    """
-    if data[-1] > data[0] * 1.3:
-        return "increasing"
-    elif data[-1] < data[0] * 0.7:
-        return "decreasing"
-    else:
-        return "fluctuating"
-
-def optimize_text_with_llm(text, model='gpt-4o-2024-05-13', api_key=None):
-    """
-    Optimize a text description using an LLM (e.g., GPT-4) to improve grammar, clarity, and narrative quality.
-    """
-    if api_key is None:
-        api_key = os.getenv("OPENAI_API_KEY")
-
-    openai.api_key = api_key
-
-    prompt = f"""
-    Please rewrite the following description to improve its clarity, grammar, and narrative quality. 
-    Keep the technical meaning but make it more professional and natural, as if it were written by an expert data analyst. 
-    Avoid redundant phrases. Output only the improved description.
-
-    Text: \"{text}\"
-    """
-
-    try:
-        response = openai.ChatCompletion.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=300
-        )
-        optimized_text = response['choices'][0]['message']['content'].strip()
-        return optimized_text
-    except Exception as e:
-        print(f"Error during LLM optimization: {e}")
-        return text  # Return original text if LLM call fails
-
-def generate_text_description_for_time_series(file_path, prediction_length, dataset_name,
-                                              llm_optimize=False, llm_api_key=None,
-                                              dataset_template_file=None, 
-                                              description_template_file=None):
-    """
-    Generate and optionally optimize text descriptions for each time window in a time series dataset.
-    """
-    # ====== Load external description & templates ======
-    dataset_templates = load_json_file(dataset_template_file) if dataset_template_file else []
-    description_templates = load_json_file(description_template_file) if description_template_file else []
-
-    print(f"Loaded {len(dataset_templates)} dataset templates")
-    print(f"Loaded {len(description_templates)} description templates")
-
-    df = pd.read_csv(file_path)
-
-    for column in df.columns:
-        dataset_column_name = f"{column}_dataset_description"
-        text_column_name = f"{column}_text_description"
-        df[dataset_column_name] = ""
-        df[text_column_name] = ""
-
-        for start in tqdm(range(0, len(df), 1), desc=f"Processing column {column}"):
-            end = start + prediction_length
-            dataset_description = generate_dataset_description(dataset_name,  dataset_templates)
-
-            # If the window exceeds data length, apply the dataset description to remaining rows and break
-            if end > len(df):
-                df.loc[start:, dataset_column_name] = dataset_description
-                df.loc[start:, text_column_name] = dataset_description
-                break
-
-            window_data = df[column][start:end].dropna().tolist()
-
-            try:
-                window_data = [float(i) for i in window_data]
-            except ValueError:
-                continue  # Skip non-numeric data windows
-
-            if len(window_data) < prediction_length:
-                continue  # Skip incomplete windows
-
-            
-            min_value = min(window_data)
-            max_value = max(window_data)
-            mean_value = round(sum(window_data) / len(window_data), 2)
-            std_value = round(pd.Series(window_data).std(), 2)
-            peak_steps = [i for i, val in enumerate(window_data) if val == max_value]
-            dip_steps = [i for i, val in enumerate(window_data) if val == min_value]
-            variability_summary = compute_variability_summary(std_value, mean_value)
-            trend = compute_trend(window_data)
-
-            selected_template = random.choice(description_templates)
-            text_description = selected_template.format(
-                prediction_length=prediction_length,
-                min_value=min_value,
-                max_value=max_value,
-                mean_value=mean_value,
-                std_value=std_value,
-                peak_steps=peak_steps,
-                dip_steps=dip_steps,
-                variability_summary=variability_summary + " " + trend,
-                total_steps=len(df[column])
-            )
+    return json.loads(Path(filepath).read_text(encoding="utf-8"))
 
 
-            if llm_optimize:
-                optimized_text = optimize_text_with_llm(
-                    text=text_description,
-                    model='gpt-4o-2024-05-13',
-                    api_key=llm_api_key
-                )
-                print(f"\nOriginal: {text_description}\nOptimized: {optimized_text}\n")
-                text_description = optimized_text 
+def load_dataset(dataset_name, json_file):
+    bank = load_json_file(json_file) if json_file else {}
+    if isinstance(bank, list):
+        bank = {entry["dataset_name"]: entry for entry in bank}
+    if dataset_name not in bank and json_file:
+        raise ValueError(f"No entry for {dataset_name!r} in {json_file}")
+    return dict(bank.get(dataset_name, {}), dataset_name=dataset_name)
 
-            df.at[start, dataset_column_name] = dataset_description
-            df.at[start, text_column_name] = text_description
 
-    output_file_path = file_path.replace(".csv", "_with_descriptions.csv")
-    df.to_csv(output_file_path, index=False)
-    print(f"Dataset and text descriptions saved to {output_file_path}")
+def window_fields(values):
+    facts = target_facts(values)
+    mean, std = facts["mean"], facts["std"]
+    level = "high" if std > 0.5 * abs(mean) else "moderate" if std > 0.2 * abs(mean) else "low"
+    return dict(
+        prediction_length=facts["length"],
+        min_value=facts["min"],
+        max_value=facts["max"],
+        mean_value=mean,
+        std_value=std,
+        trend=facts["linear_trend"],
+        peak_steps=", ".join(map(str, facts["peak_steps"])) or "none",
+        dip_steps=", ".join(map(str, facts["dip_steps"])) or "none",
+        variability_summary=level + " variability",
+    )
+
+
+def generate_text_description_for_time_series(
+    file_path,
+    prediction_length,
+    dataset_name,
+    llm_optimize=False,
+    llm_api_key=None,
+    dataset_template_file=None,
+    description_template_file=None,
+    json_file=None,
+    model="gpt-4o-2024-05-13",
+):
+    data = pd.read_csv(file_path)
+    if not 0 < prediction_length <= len(data):
+        raise ValueError("prediction_length must fit a complete window")
+    metadata = load_dataset(dataset_name, json_file)
+    metadata["total_steps"] = len(data)
+    background = metadata.get("description") or dataset_name
+    if dataset_template_file:
+        background = random.choice(load_json_file(dataset_template_file)).format(**metadata)
+    templates = load_json_file(description_template_file) if description_template_file else [DEFAULT_TEMPLATE]
+    if not templates:
+        raise ValueError("Empty description template library")
+    llm = ChatLLM(model=model, api_key=llm_api_key) if llm_optimize else None
+
+    for column in data.select_dtypes(include="number").columns:
+        data[f"{column}_dataset_description"] = background
+        text_column = f"{column}_text_description"
+        data[text_column] = ""
+        values = data[column].to_numpy(dtype=float)
+        for start in range(len(data) - prediction_length + 1):
+            window = values[start : start + prediction_length]
+            if not np.isfinite(window).all():
+                continue
+            fields = {**metadata, **window_fields(window)}
+            text = random.choice(templates).format(**fields)
+            if llm:
+                text = llm.generate("Improve clarity. Preserve all facts and return only the text.\n" + text)
+            data.at[start, text_column] = text
+
+    source = Path(file_path)
+    output = source.with_name(source.stem + "_with_descriptions.csv")
+    data.to_csv(output, index=False)
+    print(f"Saved descriptions to {output}")
+    return output
